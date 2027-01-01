@@ -63,12 +63,14 @@
  *   as for the first step of the gradient computation with the exception that
  *   we don't need to take the exponential of the scores as the Viterbi decoding
  *   works in log-space.
+ *   Only the positions from <beg> to <end>, excluded, are computed and stored at
+ *   the start of <vpsi>.
  */
-static int tag_expsc(mdl_t *mdl, const seq_t *seq, double *vpsi) {
+static int tag_expsc(mdl_t *mdl, const seq_t *seq, uint32_t beg, uint32_t end,
+                     double *vpsi) {
 	const double  *x = mdl->theta;
 	const uint32_t Y = mdl->nlbl;
-	const uint32_t T = seq->len;
-	double (*psi)[T][Y][Y] = (void *)vpsi;
+	double (*psi)[end - beg][Y][Y] = (void *)vpsi;
 	// We first have to compute the Ψ_t(y',y,x_t) weights defined as
 	//   Ψ_t(y',y,x_t) = \exp( ∑_k θ_k f_k(y',y,x_t) )
 	// So at position 't' in the sequence, for each couple (y',y) we have
@@ -93,7 +95,7 @@ static int tag_expsc(mdl_t *mdl, const seq_t *seq, double *vpsi) {
 	//   2/ we add the bigrams features weights by looping over actives
 	//        bigrams observations (we don't have to do this for t=0 since
 	//        there is no bigrams here)
-	for (uint32_t t = 0; t < T; t++) {
+	for (uint32_t t = beg; t < end; t++) {
 		const pos_t *pos = &(seq->pos[t]);
 		for (uint32_t y = 0; y < Y; y++) {
 			double sum = 0.0;
@@ -102,10 +104,10 @@ static int tag_expsc(mdl_t *mdl, const seq_t *seq, double *vpsi) {
 				sum += x[mdl->uoff[o] + y];
 			}
 			for (uint32_t yp = 0; yp < Y; yp++)
-				(*psi)[t][yp][y] = sum;
+				(*psi)[t - beg][yp][y] = sum;
 		}
 	}
-	for (uint32_t t = 1; t < T; t++) {
+	for (uint32_t t = (beg == 0) ? 1 : beg; t < end; t++) {
 		const pos_t *pos = &(seq->pos[t]);
 		for (uint32_t yp = 0, d = 0; yp < Y; yp++) {
 			for (uint32_t y = 0; y < Y; y++, d++) {
@@ -114,7 +116,7 @@ static int tag_expsc(mdl_t *mdl, const seq_t *seq, double *vpsi) {
 					const uint64_t o = pos->bobs[n];
 					sum += x[mdl->boff[o] + d];
 				}
-				(*psi)[t][yp][y] += sum;
+				(*psi)[t - beg][yp][y] += sum;
 			}
 		}
 	}
@@ -130,7 +132,7 @@ static int tag_expsc(mdl_t *mdl, const seq_t *seq, double *vpsi) {
 static int tag_memmsc(mdl_t *mdl, const seq_t *seq, double *vpsi) {
 	const uint32_t Y = mdl->nlbl;
 	const uint32_t T = seq->len;
-	tag_expsc(mdl, seq, vpsi);
+	tag_expsc(mdl, seq, 0, T, vpsi);
 	xvm_expma(vpsi, vpsi, 0.0, T * Y * Y);
 	double (*psi)[T][Y][Y] = (void *)vpsi;
 	for (uint32_t t = 0; t < T; t++) {
@@ -229,21 +231,28 @@ void tag_viterbi(mdl_t *mdl, const seq_t *seq,
 	         uint32_t out[], double *sc, double psc[]) {
 	const uint32_t Y = mdl->nlbl;
 	const uint32_t T = seq->len;
-	double   *vpsi  = xvm_new(T * Y * Y);
+	// The MEMM, posterior and forced decoding need the scores of the full
+	// sequence. Else, they are computed one position at a time so only a
+	// single Y * Y matrix is needed.
+	const bool full = mdl->type == 1 || mdl->opt->lblpost || mdl->opt->force;
+	const uint32_t P = full ? T : 1;
+	double   *vpsi  = xvm_new(P * Y * Y);
+	double   *vsel  = xmalloc(sizeof(double) * T * Y);
 	uint32_t *vback = xmalloc(sizeof(uint32_t) * T * Y);
-	double   (*psi) [T][Y][Y] = (void *)vpsi;
+	double   (*psi) [P][Y][Y] = (void *)vpsi;
+	double   (*sel) [T][Y]    = (void *)vsel;
 	uint32_t (*back)[T][Y]    = (void *)vback;
 	double *cur = xmalloc(sizeof(double) * Y);
 	double *old = xmalloc(sizeof(double) * Y);
 	// We first compute the scores for each transitions in the lattice of
-	// labels.
+	// labels. When <full> is false, this only computes the first position.
 	int op;
 	if (mdl->type == 1)
 		op = tag_memmsc(mdl, seq, vpsi);
 	else if (mdl->opt->lblpost)
 		op = tag_postsc(mdl, seq, vpsi);
 	else
-		op = tag_expsc(mdl, seq, vpsi);
+		op = tag_expsc(mdl, seq, 0, P, vpsi);
 	if (mdl->opt->force)
 		tag_forced(mdl, seq, vpsi, op);
 	// Now we can do the Viterbi algorithm. This is very similar to the
@@ -258,10 +267,14 @@ void tag_viterbi(mdl_t *mdl, const seq_t *seq,
 	// path. In order to do this efficiently, we keep in the 'back' array
 	// the indice of the y value selected by the max. This also mean that
 	// we only need the current and previous value of the α vectors, not
-	// the full matrix.
+	// the full matrix. The score Ψ of the selected arc is kept in 'sel' as
+	// it may be overwritten before the backward walk.
 	for (uint32_t y = 0; y < Y; y++)
-		cur[y] = (*psi)[0][0][y];
+		cur[y] = (*sel)[0][y] = (*psi)[0][0][y];
 	for (uint32_t t = 1; t < T; t++) {
+		const uint32_t p = full ? t : 0;
+		if (!full)
+			tag_expsc(mdl, seq, t, t + 1, vpsi);
 		for (uint32_t y = 0; y < Y; y++)
 			old[y] = cur[y];
 		for (uint32_t y = 0; y < Y; y++) {
@@ -270,15 +283,16 @@ void tag_viterbi(mdl_t *mdl, const seq_t *seq,
 			for (uint32_t yp = 0; yp < Y; yp++) {
 				double val = old[yp];
 				if (op)
-					val *= (*psi)[t][yp][y];
+					val *= (*psi)[p][yp][y];
 				else
-					val += (*psi)[t][yp][y];
+					val += (*psi)[p][yp][y];
 				if (val > bst) {
 					bst = val;
 					idx = yp;
 				}
 			}
 			(*back)[t][y] = idx;
+			(*sel)[t][y]  = (*psi)[p][idx][y];
 			cur[y]        = bst;
 		}
 	}
@@ -297,12 +311,13 @@ void tag_viterbi(mdl_t *mdl, const seq_t *seq,
 		const uint32_t y  = bst;
 		out[t - 1] = y;
 		if (psc != NULL)
-			psc[t - 1] = (*psi)[t - 1][yp][y];
+			psc[t - 1] = (*sel)[t - 1][y];
 		bst = yp;
 	}
 	free(old);
 	free(cur);
 	free(vback);
+	free(vsel);
 	xvm_free(vpsi);
 }
 
@@ -330,7 +345,7 @@ void tag_nbviterbi(mdl_t *mdl, const seq_t *seq, uint32_t N,
 	else if (mdl->opt->lblpost)
 		op = tag_postsc(mdl, seq, (double *)psi);
 	else
-		op = tag_expsc(mdl, seq, (double *)psi);
+		op = tag_expsc(mdl, seq, 0, T, (double *)psi);
 	if (mdl->opt->force)
 		tag_forced(mdl, seq, vpsi, op);
 	// Here also, it's classical but we have to keep the N best paths
